@@ -1,8 +1,9 @@
 """
-ekf.py = improve localization data using EKF
+ekf.py = improve localization data using a constant EKF
 
 guess = (x, y, theta), the robot pose on the map
-uncertainty = 3x3 covariance: how unsure we are about the guess
+A normal EKF also tracks how unsure it is and changes its weights to match. This one doesn't:
+its trust in the guess never changes, so neither does the balance between guess and sensors.
 Works with sensors that measure distance, angle, or both.
 """
 
@@ -10,7 +11,12 @@ import numpy as np
 
 from frames import wrap_angle
 from sensors import SENSORS
-from simulate import LANDMARKS, expected_reading
+from simulate import LANDMARKS, expected_reading, move
+
+# how far off we assume the guess is, always (x in m, y in m, heading in rad)
+# bigger = follow the sensors more, smaller = follow the wheels more
+TRUST = np.array([0.08, 0.08, np.radians(3)])
+
 
 def measurement_jacobian(pose, landmark, sensor):
     # H = how (distance, angle) change when (x, y, theta) change a little
@@ -41,34 +47,36 @@ def measurement_jacobian(pose, landmark, sensor):
     ])
 
 
-def correct(guess, uncertainty, readings):
-    # update the pose guess and its uncertainty with every reading
-    for i, j, measured_distance, measured_angle in readings:
-        sensor = SENSORS[i]
-        landmark = LANDMARKS[j]
-        expected_distance, expected_angle = expected_reading(guess, landmark, sensor)
-        jacobian_full = measurement_jacobian(guess, landmark, sensor)
+def predict(guess, distance, turn):
+    # move the guess by what the wheels reported
+    return move(guess, distance, turn)
 
 
-        difference, jacobian, noise_std = [], [], []
-        if measured_distance is not None:
-            difference.append(measured_distance - expected_distance)
-            jacobian.append(jacobian_full[0])
-            noise_std.append(sensor.range_noise)
-        if measured_angle is not None:
-            difference.append(wrap_angle(measured_angle - expected_angle))
-            jacobian.append(jacobian_full[1])
-            noise_std.append(sensor.bearing_noise)
-        difference = np.array(difference)                   # actual - expected reading
-        jacobian = np.array(jacobian)                       # slopes
-        sensor_noise = np.diag(np.array(noise_std)**2)      # sensor variance
-
-        difference_uncertainty = jacobian @ uncertainty @ jacobian.T + sensor_noise
+def nudge(guess, difference, slopes, noise):
+    # move the guess part of the way towards one measurement
+    # difference = measured - expected, slopes = how the measurement changes with (x, y, theta)
+    # weight on the measurement = trust^2 / (trust^2 + noise^2)
+    trust = TRUST**2 * slopes
+    guess = guess + trust / (trust @ slopes + noise**2) * difference
+    guess[2] = wrap_angle(guess[2])
+    return guess
 
 
-        gain = uncertainty @ jacobian.T @ np.linalg.inv(difference_uncertainty)
+def correct(guess, readings):
+    # nudge the guess with every distance and angle to a landmark
+    for i, j, distance, angle in readings:
+        sensor, landmark = SENSORS[i], LANDMARKS[j]
+        if distance is not None:
+            expected = expected_reading(guess, landmark, sensor)[0]
+            slopes = measurement_jacobian(guess, landmark, sensor)[0]
+            guess = nudge(guess, distance - expected, slopes, sensor.range_noise)
+        if angle is not None:
+            expected = expected_reading(guess, landmark, sensor)[1]
+            slopes = measurement_jacobian(guess, landmark, sensor)[1]
+            guess = nudge(guess, wrap_angle(angle - expected), slopes, sensor.bearing_noise)
+    return guess
 
-        guess = guess + gain @ difference                   # move the guess
-        guess[2] = wrap_angle(guess[2])
-        uncertainty = (np.eye(3) - gain @ jacobian) @ uncertainty
-    return guess, uncertainty
+
+def correct_heading(guess, heading, imu_noise):
+    # nudge the guess with the IMU's heading
+    return nudge(guess, wrap_angle(heading - guess[2]), np.array([0.0, 0.0, 1.0]), imu_noise)

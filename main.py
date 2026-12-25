@@ -1,30 +1,45 @@
 """
-main.py = interactive window comparing the snapshot EKF to a sensors-only estimate.
+main.py = interactive window: drive the robot with the keyboard while it works out where it is.
 """
+
+import time
 
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.patches import Ellipse, Wedge
-from matplotlib.widgets import Button, CheckButtons, Slider
+from matplotlib.patches import Polygon
+from matplotlib.widgets import Button, CheckButtons, RadioButtons, Slider, Widget
 
 from frames import make_transform, transform_point, wrap_angle
-from sensors import SENSORS
-from simulate import LANDMARKS, TRUE_POSE, take_readings
-from ekf import correct
+from sensors import IMU_NOISE, SENSORS, Sensor
+from simulate import LANDMARKS, TRUE_POSE
+from drive import MAP_LIMIT, DriveSim
 
-# how unsure we are about the first guess (std dev 0.5 m, 0.5 m, 10 deg)
-START_UNCERTAINTY = np.diag([0.5**2, 0.5**2, np.radians(10)**2])
-# returned when the readings can't locate the robot (std dev 1000 m, 1000 rad)
-CANT_LOCATE = np.diag([1e6, 1e6, 1e6])
+DRIVE_SPEED = 2.0               # m/s
+TURN_SPEED = np.radians(100)    # rad/s
+DRIVE_KEYS = {"w": "forward", "up": "forward", "s": "back", "down": "back",
+              "a": "left", "left": "left", "d": "right", "right": "right"}
 
-TRUE_COLOR = "#0b0b0b"
-GUESS_COLOR = "#eb6834"
-SENSOR_COLOR = "#8a8984"   # gray: sensors are background, not something to compare
-MUTED = "#52514e"
-GRID = "#e5e4e0"
-# the two estimates being compared: colour + line style, so they differ even in grayscale
-METHOD_COLORS = {"sensors only": "#1baf7a", "EKF": "#2a78d6"}
-METHOD_STYLES = {"sensors only": "--", "EKF": "-"}
+ROBOT_RADIUS = 0.3      # m
+CIRCLE = np.array([(np.cos(a), np.sin(a)) for a in np.linspace(0, 2 * np.pi, 49)])
+MAX_SENSORS = 6     # as many tick boxes as fit
+# what a new sensor can measure: label -> (distance, angle)
+SENSOR_KINDS = {"distance + angle": (True, True), "angle only": (False, True),
+                "distance only": (True, False)}
+
+# dark theme
+TEXT = "#ececec"
+MUTED = "#a3a6ad"
+GRID = "#363a41"
+BACKGROUND = "#16171a"
+PANEL = "#1e2024"         # behind the maps
+BUTTON = "#2a2d33"
+ACCENT = "#5aa2f5"
+SENSOR_COLOR = "#8f939c"   # gray: sensors are background, not something to compare
+# colour + line style for each pose, so they differ even in grayscale
+COLORS = {"true": TEXT, "wheels only": "#f58a5b",
+          "sensors only": "#35c98f", "EKF": ACCENT}
+STYLES = {"true": "-", "wheels only": "--", "sensors only": "--", "EKF": "-"}
+WIDTHS = {"sensors only": 3}    # thicker, so it still shows next to the EKF
 
 
 def error(pose, truth):
@@ -34,261 +49,460 @@ def error(pose, truth):
     return position_error, heading_error
 
 
-def pose_from_readings(readings):
-    # direct mapping, readings -> pose (the guess is never used)
-    # each reading says where its landmark sits in the robot frame
-    seen = np.array([transform_point(SENSORS[i].T_robot_sensor(), [d * np.cos(a), d * np.sin(a)])
-                     for i, _, d, a in readings])
-    on_map = LANDMARKS[[j for _, j, _, _ in readings]]
-    # heading = turn that lines up the landmark layout the robot sees with the map
-    # (each landmark measured from the middle of the group, then summed)
-    seen_c = seen - seen.mean(axis=0)
-    map_c = on_map - on_map.mean(axis=0)
-    theta = np.arctan2(np.sum(seen_c[:, 0] * map_c[:, 1] - seen_c[:, 1] * map_c[:, 0]),
-                       np.sum(seen_c * map_c))
-    # position = middle of the group on the map, minus where the robot saw it (turned by theta)
-    x, y = on_map.mean(axis=0) - make_transform(0, 0, theta)[:2, :2] @ seen.mean(axis=0)
-    return np.array([x, y, theta])
+def view_outline(pose, sensor):
+    # corners of the area a sensor can see, and the sensor's own spot, on the map
+    x, y = transform_point(make_transform(*pose) @ sensor.T_robot_sensor(), [0.0, 0.0])
+    facing = pose[2] + sensor.theta
+    angles = np.linspace(facing - sensor.fov / 2, facing + sensor.fov / 2, 40)
+    arc = np.column_stack([x + sensor.max_range * np.cos(angles),
+                           y + sensor.max_range * np.sin(angles)])
+    return np.vstack([[x, y], arc]), (x, y)
 
 
-def locate_without_guess(readings, step=1e-6):
-    # NOT an EKF: pose straight from the readings, guess ignored
-    # needs distance + angle, and at least 2 different landmarks (1 can't fix heading)
-    readings = [r for r in readings if r[2] is not None and r[3] is not None]
-    if len({j for _, j, _, _ in readings}) < 2:
-        return np.zeros(3), CANT_LOCATE
-    pose = pose_from_readings(readings)
-    # uncertainty: nudge each measured number a little, see how far the pose moves,
-    # then scale by that sensor's noise
-    slopes, noise_std = [], []
-    for k, (i, _, _, _) in enumerate(readings):
-        for which, std in ((2, SENSORS[i].range_noise), (3, SENSORS[i].bearing_noise)):
-            nudged = [list(r) for r in readings]
-            nudged[k][which] += step
-            change = pose_from_readings(nudged) - pose
-            change[2] = wrap_angle(change[2])   
-            slopes.append(change / step)
-            noise_std.append(std)
-    slopes = np.array(slopes).T                     # 3 x (number of measured numbers)
-    uncertainty = slopes @ np.diag(np.array(noise_std)**2) @ slopes.T
-    return pose, uncertainty
+def draw_landmarks(ax, **kwargs):
+    # returns the triangles and the list of number labels
+    triangles, = ax.plot(LANDMARKS[:, 0], LANDMARKS[:, 1], "^", color=MUTED, ms=8, **kwargs)
+    return triangles, [ax.annotate(str(j), spot, textcoords="offset points", xytext=(7, 4),
+                                   color=MUTED, fontsize=8, **kwargs)
+                       for j, spot in enumerate(LANDMARKS)]
 
 
-def pinned_down(uncertainty):
-    # did the readings actually locate the robot? (std dev under 5 m and 45 deg)
-    std = np.sqrt(np.diag(uncertainty))
-    return std[0] < 5 and std[1] < 5 and std[2] < np.radians(45)
+class Scene:
+    """
+    Everything that moves on one map. The shapes are made once, then update() moves them:
+    making new ones for every frame is too slow.
+    """
+
+    def __init__(self, ax, close_up=False):
+        self.ax = ax
+        self.close_up = close_up    # a close-up follows the robot
+        self.artists = []           # in drawing order, back to front
+        if close_up:
+            self.grid = self.line(GRID, lw=0.8)
+            triangles, self.labels = draw_landmarks(ax, animated=True)
+            for label in self.labels:
+                label.set(clip_on=True, clip_box=ax.bbox)   # no text outside the map
+        self.views = [self.area(SENSOR_COLOR, 0.12) for _ in range(MAX_SENSORS)]
+        self.sight_lines = self.line(SENSOR_COLOR, lw=1, ls=":")
+        if close_up:
+            self.artists += [triangles, *self.labels]
+        # sensors only makes separate fixes, not a path, so its trail is dots
+        self.trails = {name: self.line(COLORS[name], lw=1.3, ls=STYLES[name], alpha=0.6)
+                       if name != "sensors only" else
+                       self.line(COLORS[name], ls="", marker=".", ms=4, alpha=0.6)
+                       for name in COLORS}
+        self.sensor_spots = self.line(SENSOR_COLOR, ls="", marker="s", ms=5)
+        self.true_body = self.area(COLORS["true"], 0.85)
+        self.bodies, self.noses = {}, {}
+        for name in COLORS:
+            width = WIDTHS.get(name, 2)
+            self.bodies[name] = self.line(COLORS[name], lw=width, ls=STYLES[name])
+            self.noses[name] = self.line(COLORS[name], lw=width)
+        self.new_view = self.area(ACCENT, 0.12)
+        self.new_edge = self.line(ACCENT, lw=1.5, ls="--")
+        self.new_spot = self.line(ACCENT, ls="", marker="s", ms=6)
+
+    # animated = left out of the still picture, see build_gui()
+    def line(self, color, **kwargs):
+        line, = self.ax.plot([], [], color=color, animated=True, **kwargs)
+        self.artists.append(line)
+        return line
+
+    def area(self, color, alpha):
+        area = Polygon(np.zeros((1, 2)), facecolor=color, alpha=alpha, lw=0, animated=True)
+        self.ax.add_patch(area)
+        self.artists.append(area)
+        return area
+
+    def update(self, sim, enabled, new_sensor=None):
+        truth = sim.truth
+        if self.close_up:
+            self.follow(truth)
+        self.update_sensors(truth, sim.readings, enabled, new_sensor)
+        for name, points in sim.trails.items():
+            if points:
+                self.trails[name].set_data(np.array(points).T)
+            else:
+                self.trails[name].set_data([], [])
+        self.move_robot("true", truth)
+        self.true_body.set_xy(truth[:2] + ROBOT_RADIUS * CIRCLE)
+        for name, pose in sim.estimates.items():
+            self.bodies[name].set_visible(pose is not None)
+            self.noses[name].set_visible(pose is not None)
+            if pose is not None:
+                self.move_robot(name, pose)
+
+    def move_robot(self, name, pose):
+        # circle = body, line = which way it faces
+        x, y, theta = pose
+        self.bodies[name].set_data((pose[:2] + ROBOT_RADIUS * CIRCLE).T)
+        self.noses[name].set_data([x, x + 0.6 * np.cos(theta)], [y, y + 0.6 * np.sin(theta)])
+
+    def update_sensors(self, truth, readings, enabled, new_sensor):
+        # each enabled sensor's view, and lines to the landmarks it saw
+        spots = {}
+        for i, view in enumerate(self.views):
+            shown = i < len(SENSORS) and enabled[i]
+            view.set_visible(shown)
+            if shown:
+                outline, spots[i] = view_outline(truth, SENSORS[i])
+                view.set_xy(outline)
+        self.sensor_spots.set_data([x for x, _ in spots.values()], [y for _, y in spots.values()])
+        gap = (np.nan, np.nan)      # breaks the line between one sight line and the next
+        points = [p for i, j, _, _ in readings if i in spots for p in (spots[i], LANDMARKS[j], gap)]
+        self.sight_lines.set_data([x for x, _ in points], [y for _, y in points])
+        # preview of the sensor being added
+        for artist in (self.new_view, self.new_edge, self.new_spot):
+            artist.set_visible(new_sensor is not None)
+        if new_sensor is not None:
+            outline, spot = view_outline(truth, new_sensor)
+            self.new_view.set_xy(outline)
+            self.new_edge.set_data(np.vstack([outline, outline[:1]]).T)
+            self.new_spot.set_data([spot[0]], [spot[1]])
+
+    def follow(self, truth):
+        (left, right), (bottom, top) = ((truth[0] - 2.8, truth[0] + 2.8),
+                                        (truth[1] - 1.8, truth[1] + 1.8))
+        self.ax.set(xlim=(left, right), ylim=(bottom, top))
+        points = []                 # 1 m grid
+        for x in np.arange(np.ceil(left), right):
+            points += [(x, bottom), (x, top), (np.nan, np.nan)]
+        for y in np.arange(np.ceil(bottom), top):
+            points += [(left, y), (right, y), (np.nan, np.nan)]
+        self.grid.set_data(np.array(points).T)
+        for label, (x, y) in zip(self.labels, LANDMARKS):
+            label.set_visible(left < x < right and bottom < y < top)
 
 
-def run_once(truth, guess_error, enabled, seed):
-    # simulate readings, keep the enabled sensors' ones, then estimate the pose two ways
-    # from the SAME readings:
-    #   sensors only -> readings alone, guess ignored
-    #   EKF          -> guess + readings, each weighted by how much it's trusted
-    np.random.seed(seed)
-    readings = [r for r in take_readings(truth) if enabled[r[0]]]
-    guess = truth + guess_error
-    guess[2] = wrap_angle(guess[2])
-    estimates = {
-        "sensors only": locate_without_guess(readings),
-        "EKF": correct(guess, START_UNCERTAINTY, readings),
-    }   # each is (estimate, uncertainty)
-    return readings, guess, estimates
+def sensor_name(degrees):
+    # name a sensor after the way it points, e.g. "left" or "45° right"
+    names = {0: "front", 90: "left", -90: "right", 180: "rear", -180: "rear"}
+    name = names.get(degrees, f"{abs(degrees):.0f}° {'left' if degrees > 0 else 'right'}")
+    taken = {s.name for s in SENSORS}
+    if name not in taken:
+        return name
+    return next(f"{name} {n}" for n in range(2, 100) if f"{name} {n}" not in taken)
 
 
-def run_trials(truth, guess_error, enabled, runs=200):
-    # average error over many noise draws (only runs where the robot was located)
-    errors = {name: [] for name in METHOD_COLORS}
-    for seed in range(runs):
-        _, _, estimates = run_once(truth, guess_error, enabled, seed)
-        for name, (estimate, uncertainty) in estimates.items():
-            if pinned_down(uncertainty):
-                errors[name].append(error(estimate, truth))
-    text = f"{runs} trials (this setup):\n"
-    for name, errs in errors.items():
-        text += f"  {name}\n"
-        if errs:
-            errs = np.array(errs)
-            text += (f"    mean  {errs[:, 0].mean():.3f} m, {np.degrees(errs[:, 1].mean()):.2f} deg\n"
-                     f"    worst {errs[:, 0].max():.3f} m, {np.degrees(errs[:, 1].max()):.2f} deg\n")
-        if len(errs) < runs:
-            text += f"    couldn't locate in {runs - len(errs)} runs\n"
-    return text
+def sensors_only_problem(readings, pose):
+    # why the sensors alone can't localize the robot right now ("" if they can)
+    if pose is not None:
+        return ""
+    if not readings:
+        reason = "They see no landmarks."
+    elif all(distance is None or angle is None for _, _, distance, angle in readings):
+        reason = "They need one sensor to measure both distance and angle."
+    else:
+        reason = "They only see one landmark, so the robot's heading is unknown."
+    return f"Sensors only can't localize the robot.\n{reason}"
 
 
-def draw_robot(ax, pose, color, label, ls="-"):
-    # circle = body, line = which way it faces
-    x, y, theta = pose
-    ax.add_patch(plt.Circle((x, y), 0.3, fill=False, color=color, lw=2, ls=ls, label=label))
-    ax.plot([x, x + 0.6 * np.cos(theta)], [y, y + 0.6 * np.sin(theta)], color=color, lw=2, ls=ls)
+def draw_results(ax, truth, poses, note, problem):
+    # table of errors. The line samples on the left double as the legend
+    def write(x, y, text, color=TEXT, **kwargs):
+        ax.text(x, y, text, color=color, fontsize=9.5, va="center", **kwargs)
+
+    def sample(y, name):
+        ax.plot([0, 0.06], [y, y], color=COLORS[name], ls=STYLES[name], lw=WIDTHS.get(name, 2.5))
+
+    write(0, 0.95, "Error", weight="bold")
+    for x, text in ((0.75, "position"), (1.0, "heading")):
+        write(x, 0.95, text, MUTED, ha="right")
+    sample(0.83, "true")
+    write(0.09, 0.83, "true robot")
+    y = 0.71
+    for name, pose in poses.items():
+        sample(y, name)
+        write(0.09, y, name)
+        if pose is None:
+            write(1.0, y, "can't locate", MUTED, ha="right")
+        else:
+            position, turn = error(pose, truth)
+            write(0.75, y, f"{position:.2f} m", ha="right")
+            write(1.0, y, f"{np.degrees(turn):.1f}°", ha="right")
+        y -= 0.12
+    write(0, 0.29, problem, COLORS["sensors only"], linespacing=1.4)
+    write(0, 0.07, note, MUTED, linespacing=1.4)
 
 
-def draw_sensors(ax, pose, readings, enabled):
-    # each enabled sensor's spot on the robot, its view cone, and lines to what it saw
-    T_world_robot = make_transform(pose[0], pose[1], pose[2])
-    sensor_spots = {}
-    labelled = False
-    for i, sensor in enumerate(SENSORS):
-        if not enabled[i]:
-            continue
-        sx, sy = transform_point(T_world_robot @ sensor.T_robot_sensor(), [0.0, 0.0])
-        sensor_spots[i] = (sx, sy)
-        facing = np.degrees(pose[2] + sensor.theta)
-        half_fov = np.degrees(sensor.fov / 2)
-        ax.add_patch(Wedge((sx, sy), sensor.max_range, facing - half_fov, facing + half_fov,
-                           color=SENSOR_COLOR, alpha=0.10, lw=0))
-        ax.plot(sx, sy, "s", color=SENSOR_COLOR, ms=7, label=None if labelled else "sensors")
-        labelled = True
-        ax.annotate(sensor.name, (sx, sy), textcoords="offset points", xytext=(8, -14),
-                    color=MUTED, fontsize=8)
-    for i, j, _, _ in readings:
-        sx, sy = sensor_spots[i]
-        ax.plot([sx, LANDMARKS[j][0]], [sy, LANDMARKS[j][1]], color=SENSOR_COLOR, lw=1, ls=":")
+def make_slider(fig, spot, label, low, high, start, step, fmt):
+    slider = Slider(fig.add_axes(spot), label, low, high, valinit=start, valstep=step,
+                    valfmt=fmt, color=ACCENT, track_color=GRID, initcolor="none",
+                    handle_style={"facecolor": TEXT, "edgecolor": ACCENT, "size": 11})
+    slider.label.set(color=TEXT, fontsize=9.5)
+    slider.valtext.set(color=MUTED, fontsize=9.5)
+    return slider
 
 
-def draw_uncertainty(ax, pose, uncertainty, color, label):
-    # 95% region for the position: an ellipse stretched along the directions
-    # where (x, y) is most and least unsure (eigenvectors of the 2x2 covariance)
-    variances, directions = np.linalg.eigh(uncertainty[:2, :2])   # smallest first
-    angle = np.degrees(np.arctan2(directions[1, 1], directions[0, 1]))
-    scale = 2.448   # 95% of 2D normal samples fall within 2.448 std devs
-    ax.add_patch(Ellipse(pose[:2], 2 * scale * np.sqrt(variances[1]),
-                         2 * scale * np.sqrt(variances[0]), angle=angle, fill=False,
-                         color=color, lw=1.5, ls=":", label=label))
+def make_button(fig, spot, label):
+    button = Button(fig.add_axes(spot), label, color=BUTTON, hovercolor=GRID, useblit=False)
+    button.label.set(color=TEXT, fontsize=10)
+    for spine in button.ax.spines.values():
+        spine.set_visible(False)
+    return button
 
 
-def draw_scene(ax, truth, guess, estimates, readings, enabled):
-    ax.plot(LANDMARKS[:, 0], LANDMARKS[:, 1], "^", color=MUTED, ms=9, label="landmarks")
-    for j, (lx, ly) in enumerate(LANDMARKS):
-        ax.annotate(str(j), (lx, ly), textcoords="offset points", xytext=(6, 4),
-                    color=MUTED, fontsize=8)
-    draw_sensors(ax, truth, readings, enabled)
-    draw_robot(ax, truth, TRUE_COLOR, "true pose")
-    draw_robot(ax, guess, GUESS_COLOR, "guess")
-    for name, (estimate, uncertainty) in estimates.items():
-        if pinned_down(uncertainty):
-            draw_robot(ax, estimate, METHOD_COLORS[name], f"{name} estimate", METHOD_STYLES[name])
-            draw_uncertainty(ax, estimate, uncertainty, METHOD_COLORS[name], None)
-    # one gray legend entry for both ellipses (draws nothing on the map)
-    ax.plot([], [], color=MUTED, lw=1.5, ls=":", label="95% region (dotted)")
-    ax.set_aspect("equal")
-    ax.set_xlabel("x (m)", color=MUTED)
-    ax.set_ylabel("y (m)", color=MUTED)
-    ax.grid(color=GRID, lw=0.8)
-    ax.set_axisbelow(True)
+def show_widget(widget, visible):
+    # a hidden widget would still react to clicks, so switch it off too
+    widget.ax.set_visible(visible)
+    # (called on Widget because tick boxes use set_active(n) to mean "click box n")
+    Widget.set_active(widget, visible)
+
+
+def make_sensor_boxes(ax, ticked):
+    # one tick box per sensor, plus one for the IMU
+    ax.clear()
+    ax.axis("off")
+    return CheckButtons(ax, [s.name for s in SENSORS] + ["IMU (heading)"], ticked, useblit=False,
+                        label_props={"color": [TEXT], "fontsize": [10]},
+                        frame_props={"edgecolor": MUTED, "s": 60},
+                        check_props={"facecolor": ACCENT, "s": 60})
 
 
 def build_gui():
-    fig = plt.figure(figsize=(15, 8.5))
-    fig.suptitle("Snapshot EKF vs sensors only: click the map to move the robot",
-                 color=TRUE_COLOR)
-    ax_map = fig.add_axes([0.04, 0.33, 0.44, 0.58])
-    ax_zoom = fig.add_axes([0.53, 0.33, 0.24, 0.58])
-    ax_info = fig.add_axes([0.80, 0.33, 0.19, 0.58])
+    fig = plt.figure("2D robot sim", figsize=(14, 8.5), facecolor=BACKGROUND)
+    manager = fig.canvas.manager
+    # W, A, S, D and the arrows drive the robot, so drop matplotlib's own shortcuts
+    # (S would open the save window) and the toolbar (its pan/zoom fights with clicks)
+    if getattr(manager, "key_press_handler_id", None) is not None:
+        fig.canvas.mpl_disconnect(manager.key_press_handler_id)
+    if getattr(manager, "toolbar", None) is not None and hasattr(manager.toolbar, "pack_forget"):
+        manager.toolbar.pack_forget()
 
-    # controls along the bottom
-    # column 1: robot and guess
-    heading = Slider(fig.add_axes([0.15, 0.22, 0.22, 0.03]), "true heading (deg)",
-                     -180, 180, valinit=np.degrees(TRUE_POSE[2]), valstep=1)
-    guess_dx = Slider(fig.add_axes([0.15, 0.16, 0.22, 0.03]), "guess error x (m)",
-                      -1.5, 1.5, valinit=0.5, valstep=0.05)
-    guess_dy = Slider(fig.add_axes([0.15, 0.10, 0.22, 0.03]), "guess error y (m)",
-                      -1.5, 1.5, valinit=-0.3, valstep=0.05)
-    guess_dth = Slider(fig.add_axes([0.15, 0.04, 0.22, 0.03]), "guess error heading (deg)",
-                       -45, 45, valinit=10, valstep=1)
-    # column 2: sensor noise (std dev), applied to every sensor, and the buttons
+    fig.text(0.035, 0.952, "Where is the robot?", color=TEXT, fontsize=17, weight="bold",
+             va="center")
+    fig.text(0.035, 0.912,
+             "Drive with W A S D or the arrow keys. Click the map to start somewhere else.",
+             color=MUTED, fontsize=10.5, va="center")
+
+    ax_map = fig.add_axes([0.035, 0.27, 0.56, 0.62])
+    ax_zoom = fig.add_axes([0.63, 0.27, 0.34, 0.355])
+    ax_info = fig.add_axes([0.63, 0.67, 0.34, 0.29])
+    for ax in (ax_map, ax_zoom):
+        ax.set_facecolor(PANEL)
+        ax.set_aspect("equal")
+        ax.set_axisbelow(True)
+        ax.tick_params(length=0, labelsize=8, labelcolor=MUTED)
+        for spine in ax.spines.values():
+            spine.set_color(GRID)
+    ax_map.set(xlim=(-10, 10), ylim=(-7, 7), xticks=range(-10, 11, 2), yticks=range(-6, 7, 2))
+    ax_map.grid(color=GRID, lw=0.8)
+    draw_landmarks(ax_map)
+    ax_zoom.set(xticks=[], yticks=[])   # its grid moves with the robot, see Scene.follow()
+    ax_zoom.set_title("Close-up (1 m squares)", color=MUTED, fontsize=9, loc="left")
+    scenes = [Scene(ax_map), Scene(ax_zoom, close_up=True)]
+    ax_info.set(xlim=(0, 1), ylim=(0, 1))
+    ax_info.axis("off")
+
+    # controls along the bottom, in three columns
+    def column_title(x, text):
+        return fig.text(x, 0.205, text, color=TEXT, fontsize=10.5, weight="bold")
+
+    main_titles = [column_title(0.035, "Starting guess is off by"),
+                   column_title(0.36, "Noise"), column_title(0.71, "Sensors on")]
+    guess_dx = make_slider(fig, [0.10, 0.145, 0.19, 0.03], "x", -1.5, 1.5, 0, 0.05, "%.2f m")
+    guess_dy = make_slider(fig, [0.10, 0.095, 0.19, 0.03], "y", -1.5, 1.5, 0, 0.05, "%.2f m")
+    guess_dth = make_slider(fig, [0.10, 0.045, 0.19, 0.03], "heading", -45, 45, 0, 1, "%.0f°")
+
     start_range_noise = next((s.range_noise for s in SENSORS if s.range_noise is not None), 0.1)
     start_bearing_noise = next((s.bearing_noise for s in SENSORS if s.bearing_noise is not None),
                                np.radians(2))
-    range_noise = Slider(fig.add_axes([0.55, 0.22, 0.17, 0.03]), "distance noise (m)",
-                         0.01, 1.0, valinit=start_range_noise, valstep=0.01)
-    bearing_noise = Slider(fig.add_axes([0.55, 0.16, 0.17, 0.03]), "angle noise (deg)",
-                           0.1, 20, valinit=np.degrees(start_bearing_noise), valstep=0.1)
-    noise_button = Button(fig.add_axes([0.45, 0.04, 0.12, 0.06]), "New noise")
-    trials_button = Button(fig.add_axes([0.60, 0.04, 0.12, 0.06]), "Run 200 trials")
-    # column 3: which sensors are on
-    fig.text(0.80, 0.235, "sensors on", color=MUTED)
-    sensor_boxes = CheckButtons(fig.add_axes([0.80, 0.10, 0.15, 0.13]),
-                                [s.name for s in SENSORS], [True] * len(SENSORS))
+    range_noise = make_slider(fig, [0.46, 0.155, 0.17, 0.03], "distance noise",
+                              0.01, 1.0, start_range_noise, 0.01, "%.2f m")
+    bearing_noise = make_slider(fig, [0.46, 0.115, 0.17, 0.03], "angle noise",
+                                0.1, 20, np.degrees(start_bearing_noise), 0.1, "%.1f°")
+    imu_noise = make_slider(fig, [0.46, 0.075, 0.17, 0.03], "IMU noise",
+                            0.1, 30, np.degrees(IMU_NOISE), 0.1, "%.1f°")
+    wheel_noise = make_slider(fig, [0.46, 0.035, 0.17, 0.03], "wheel noise",
+                              0.0, 0.3, 0.05, 0.01, "%.2f")
 
-    state = {"x": TRUE_POSE[0], "y": TRUE_POSE[1], "seed": 0, "trials": ""}
+    sensor_boxes = make_sensor_boxes(fig.add_axes([0.70, 0.025, 0.12, 0.17]),
+                                     [True] * (len(SENSORS) + 1))
+    restart_button = make_button(fig, [0.83, 0.125, 0.14, 0.05], "Restart")
+    add_button = make_button(fig, [0.83, 0.055, 0.14, 0.05], "Add sensor")
 
-    def current_setup():
+    # the "add sensor" form takes the place of the controls while it's open
+    form_titles = [column_title(0.035, "New sensor: where it sits"),
+                   column_title(0.36, "Where it looks"), column_title(0.71, "What it measures")]
+    new_x = make_slider(fig, [0.10, 0.145, 0.19, 0.03], "forward", -0.4, 0.4, 0, 0.05, "%.2f m")
+    new_y = make_slider(fig, [0.10, 0.095, 0.19, 0.03], "left", -0.4, 0.4, 0, 0.05, "%.2f m")
+    new_direction = make_slider(fig, [0.46, 0.145, 0.17, 0.03], "direction (+ is left)",
+                                -180, 180, 90, 5, "%.0f°")
+    new_fov = make_slider(fig, [0.46, 0.095, 0.17, 0.03], "view width", 10, 360, 90, 5, "%.0f°")
+    new_range = make_slider(fig, [0.46, 0.045, 0.17, 0.03], "view distance",
+                            1, 15, 6, 0.5, "%.1f m")
+    new_kind = RadioButtons(fig.add_axes([0.70, 0.045, 0.12, 0.14]), list(SENSOR_KINDS),
+                            useblit=False, label_props={"color": [TEXT], "fontsize": [10]},
+                            radio_props={"edgecolor": MUTED, "facecolor": ACCENT, "s": 50})
+    new_kind.ax.axis("off")
+    confirm_button = make_button(fig, [0.83, 0.125, 0.14, 0.05], "Add to robot")
+    cancel_button = make_button(fig, [0.83, 0.055, 0.14, 0.05], "Cancel")
+    form = [new_x, new_y, new_direction, new_fov, new_range, new_kind, confirm_button,
+            cancel_button]
+
+    state = {"x": TRUE_POSE[0], "y": TRUE_POSE[1], "sim": None, "keys": set(),
+             "last_time": time.perf_counter(), "pictures": {}, "table": [],
+             "table_time": 0.0, "boxes": sensor_boxes, "adding": False}
+
+    # --- drawing: the still parts are kept as a picture, so only the moving parts
+    # have to be drawn each frame (redrawing everything is too slow for driving)
+
+    def draw_moving_parts(ax):
+        artists = state["table"] if ax is ax_info else next(s.artists for s in scenes if s.ax is ax)
+        for artist in artists:
+            ax.draw_artist(artist)
+
+    def on_full_draw(_):
+        for ax in (ax_map, ax_zoom, ax_info):
+            state["pictures"][ax] = fig.canvas.copy_from_bbox(ax.bbox.padded(2))
+        for ax in (ax_map, ax_zoom, ax_info):
+            draw_moving_parts(ax)
+
+    def update_table():
+        sim = state["sim"]
+        for artist in state["table"]:
+            artist.remove()
+        seen = len(sim.readings)
+        note = (f"Drove {sim.distance:.1f} m.  {seen} landmark reading{'' if seen == 1 else 's'}.")
+        problem = sensors_only_problem(sim.readings, sim.estimates["sensors only"])
+        draw_results(ax_info, sim.truth, sim.estimates, note, problem)
+        state["table"] = [*ax_info.lines, *ax_info.texts]
+        for artist in state["table"]:
+            artist.set_animated(True)       # leaves it out of the still picture
+
+    def show(quick=False):
+        # quick = only redraw what moved, on top of the saved picture
+        for scene in scenes:
+            scene.update(state["sim"], state["boxes"].get_status(),
+                         new_sensor() if state["adding"] else None)
+        changed = [ax_map, ax_zoom]
+        # the table changes 5 times a second: easier to read, and faster
+        now = time.perf_counter()
+        if not quick or now - state["table_time"] > 0.2:
+            state["table_time"] = now
+            update_table()
+            changed.append(ax_info)
+        if not quick or not state["pictures"]:
+            fig.canvas.draw_idle()
+            return
+        for ax in changed:
+            fig.canvas.restore_region(state["pictures"][ax])
+            draw_moving_parts(ax)
+            fig.canvas.blit(ax.bbox.padded(2))    # 2 pixels extra, to cover the edges
+
+    # --- driving
+
+    def use_noise_sliders():
         # copy the noise sliders onto every sensor (both the simulation and the EKF read these)
         for sensor in SENSORS:
             if sensor.range_noise is not None:
                 sensor.range_noise = range_noise.val
             if sensor.bearing_noise is not None:
                 sensor.bearing_noise = np.radians(bearing_noise.val)
-        truth = np.array([state["x"], state["y"], np.radians(heading.val)])
-        guess_error = np.array([guess_dx.val, guess_dy.val, np.radians(guess_dth.val)])
-        enabled = sensor_boxes.get_status()
-        return truth, guess_error, enabled
 
-    def redraw(keep_trials=False):
-        if not keep_trials:
-            state["trials"] = ""
-        truth, guess_error, enabled = current_setup()
-        readings, guess, estimates = run_once(truth, guess_error, enabled, state["seed"])
+    def restart(_=None):
+        truth = np.array([state["x"], state["y"], TRUE_POSE[2]])
+        truth[:2] = np.clip(truth[:2], -MAP_LIMIT, MAP_LIMIT)
+        guess = truth + [guess_dx.val, guess_dy.val, np.radians(guess_dth.val)]
+        guess[2] = wrap_angle(guess[2])
+        state["sim"] = DriveSim(truth, guess)
+        show()
+        state["table_time"] = 0.0       # update the table again once there are readings
 
-        for ax in (ax_map, ax_zoom):
-            ax.clear()
-            draw_scene(ax, truth, guess, estimates, readings, enabled)
-        ax_map.set_xlim(-10, 10)
-        ax_map.set_ylim(-7, 7)
-        ax_map.set_title("Whole map", color=TRUE_COLOR)
-        ax_zoom.set_xlim(truth[0] - 2, truth[0] + 2)
-        ax_zoom.set_ylim(truth[1] - 2, truth[1] + 2)
-        ax_zoom.set_title("Zoomed in on the robot", color=TRUE_COLOR)
+    def tick():
+        now = time.perf_counter()
+        dt = min(now - state["last_time"], 0.1)     # no big jumps after a pause
+        state["last_time"] = now
+        held = {DRIVE_KEYS[key] for key in state["keys"]}
+        forward = ("forward" in held) - ("back" in held)
+        turn = ("left" in held) - ("right" in held)
+        use_noise_sliders()
+        *enabled, imu_on = state["boxes"].get_status()        # the IMU is the last box
+        state["sim"].step(forward * DRIVE_SPEED, turn * TURN_SPEED, dt, wheel_noise.val, enabled,
+                          np.radians(imu_noise.val) if imu_on else None)
+        show(quick=True)
 
-        info = f"readings used: {len(readings)}   (noise seed {state['seed']})\n\n"
-        info += "error          position   heading\n"
-        guess_pos, guess_head = error(guess, truth)
-        info += f"guess          {guess_pos:6.3f} m  {np.degrees(guess_head):6.2f} deg\n"
-        spread = "\nestimate std dev  x / y (m)  heading\n"
-        for name, (estimate, uncertainty) in estimates.items():
-            if pinned_down(uncertainty):
-                est_pos, est_head = error(estimate, truth)
-                std = np.sqrt(np.diag(uncertainty))
-                info += f"{name:<14} {est_pos:6.3f} m  {np.degrees(est_head):6.2f} deg\n"
-                spread += f"{name:<14} {std[0]:.2f} / {std[1]:.2f}  {np.degrees(std[2]):5.2f} deg\n"
-            else:
-                info += f"{name:<14} can't locate\n"
-        info += spread + "\n" + state["trials"]
-        ax_info.clear()
-        ax_info.axis("off")
-        ax_info.text(0, 1, info, va="top", family="monospace", fontsize=9, color=TRUE_COLOR)
-        handles, labels = ax_zoom.get_legend_handles_labels()
-        ax_info.legend(handles, labels, loc="lower left", frameon=False, fontsize=9)
+    timer = fig.canvas.new_timer(interval=5)
+    timer.add_callback(tick)
+
+    # --- adding a sensor
+
+    def new_sensor():
+        # the sensor described by the form
+        distance, angle = SENSOR_KINDS[new_kind.value_selected]
+        return Sensor(sensor_name(new_direction.val), x=new_x.val, y=new_y.val,
+                      theta=np.radians(new_direction.val),
+                      range_noise=range_noise.val if distance else None,
+                      bearing_noise=np.radians(bearing_noise.val) if angle else None,
+                      max_range=new_range.val, fov=np.radians(new_fov.val))
+
+    def show_form(adding):
+        state["adding"] = adding
+        controls = [guess_dx, guess_dy, guess_dth, range_noise, bearing_noise, imu_noise,
+                    wheel_noise, state["boxes"], restart_button, add_button]
+        for widget in controls:
+            show_widget(widget, not adding)
+        for widget in form:
+            show_widget(widget, adding)
+        for title in main_titles:
+            title.set_visible(not adding)
+        for title in form_titles:
+            title.set_visible(adding)
+        if len(SENSORS) >= MAX_SENSORS:
+            add_button.set_active(False)
+            add_button.label.set(text="No room for more", color=MUTED)
         fig.canvas.draw_idle()
+
+    def add_sensor(_):
+        *enabled, imu_on = state["boxes"].get_status()
+        SENSORS.append(new_sensor())
+        state["boxes"].disconnect_events()      # the old boxes, about to be replaced
+        state["boxes"] = make_sensor_boxes(state["boxes"].ax, [*enabled, True, imu_on])
+        show_form(False)
+
+    # --- what the controls do
 
     def on_click(event):
         # left-click on the map moves the robot there
         if event.inaxes is ax_map and event.button == 1:
             state["x"], state["y"] = event.xdata, event.ydata
-            redraw()
+            restart()
 
-    def new_noise(_):
-        state["seed"] += 1
-        redraw()
+    def drive_key(event):
+        key = (event.key or "").lower().split("+")[-1]      # "shift+up" -> "up"
+        return key if key in DRIVE_KEYS else None
 
-    def trials(_):
-        state["trials"] = run_trials(*current_setup())
-        redraw(keep_trials=True)
+    def on_key_press(event):
+        if drive_key(event):
+            state["keys"].add(drive_key(event))
 
-    for slider in (heading, guess_dx, guess_dy, guess_dth, range_noise, bearing_noise):
-        slider.on_changed(lambda _: redraw())
-    sensor_boxes.on_clicked(lambda _: redraw())
-    noise_button.on_clicked(new_noise)
-    trials_button.on_clicked(trials)
+    def on_key_release(event):
+        state["keys"].discard(drive_key(event))
+
+    for slider in (guess_dx, guess_dy, guess_dth):
+        slider.on_changed(restart)      # the guess only matters at the start
+    restart_button.on_clicked(restart)
+    add_button.on_clicked(lambda _: show_form(True))
+    cancel_button.on_clicked(lambda _: show_form(False))
+    confirm_button.on_clicked(add_sensor)
     fig.canvas.mpl_connect("button_press_event", on_click)
+    fig.canvas.mpl_connect("key_press_event", on_key_press)
+    fig.canvas.mpl_connect("key_release_event", on_key_release)
+    fig.canvas.mpl_connect("draw_event", on_full_draw)
+    fig.canvas.mpl_connect("close_event", lambda _: timer.stop())
+    if hasattr(fig.canvas, "get_tk_widget"):
+        # switching to another window hides the key release, so let go of every key
+        fig.canvas.get_tk_widget().bind("<FocusOut>", lambda _: state["keys"].clear(), add="+")
 
-    redraw()
+    show_form(False)
+    restart()
+    timer.start()
     # the widgets must stay referenced, or matplotlib stops responding to them
-    widgets = {"heading": heading, "guess_dx": guess_dx, "guess_dy": guess_dy,
-               "guess_dth": guess_dth, "range_noise": range_noise,
-               "bearing_noise": bearing_noise, "sensors": sensor_boxes,
-               "noise": noise_button, "trials": trials_button}
+    widgets = {"guess_dx": guess_dx, "guess_dy": guess_dy, "guess_dth": guess_dth,
+               "range_noise": range_noise, "bearing_noise": bearing_noise,
+               "imu_noise": imu_noise, "wheel_noise": wheel_noise,
+               "restart": restart_button, "add": add_button, "form": form, "timer": timer,
+               "state": state}
     return fig, widgets
 
 

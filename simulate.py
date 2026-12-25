@@ -1,7 +1,7 @@
 """
 simulate.py = simulate robot localization
 
-Robot stands still at TRUE_POSE. Every sensor in SENSORS takes one set
+The robot starts at TRUE_POSE and can be moved with move(). Every sensor in SENSORS takes one set
 of readings of the landmarks it can see. The robot only
 has a rough GUESS of where it is; the EKF will use the readings to fix it.
 """
@@ -19,6 +19,24 @@ LANDMARKS = np.array([
 
 # where the robot really is (x, y, heading) - hidden from the EKF
 TRUE_POSE = np.array([0.0, 3.0, np.radians(40)])
+
+
+def move(pose, distance, turn):
+    # drive forward by distance (m) while turning by turn (rad)
+    # uses the heading halfway through the turn, which is close to the real arc
+    x, y, theta = pose
+    middle = theta + turn / 2
+    return np.array([x + distance * np.cos(middle),
+                     y + distance * np.sin(middle),
+                     wrap_angle(theta + turn)])
+
+
+def wheel_noise_std(distance, turn, wheel_noise):
+    # std dev of the error in the wheels' (distance, turn) report
+    # variance grows with the motion, so the drift doesn't depend on the step size
+    # wheel_noise = std dev after driving 1 m (or turning 1 rad)
+    std = wheel_noise * np.sqrt(abs(distance) + abs(turn))
+    return np.array([std, std])
 
 
 def expected_reading(pose, landmark, sensor):
@@ -53,6 +71,11 @@ def take_readings(pose, noisy=True):
                 angle = None
             readings.append((i, j, d, angle)) #sensor_num, landmark_num, distance, angle
     return readings
+
+
+def take_heading(pose, imu_noise):
+    # the IMU's noisy reading of the robot's heading on the map
+    return wrap_angle(pose[2] + np.random.normal(0, imu_noise))
 
 
 if __name__ == "__main__":

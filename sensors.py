@@ -34,6 +34,9 @@ SENSORS = [
            max_range=6.0, fov=np.radians(90)),
 ]
 
+# the IMU's compass measures the robot's heading directly: std dev of its error (rad)
+IMU_NOISE = np.radians(5)
+
 
 if __name__ == "__main__":
     front = SENSORS[0]
