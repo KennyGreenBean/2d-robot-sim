@@ -21,6 +21,7 @@ DRIVE_KEYS = {"w": "forward", "up": "forward", "s": "back", "down": "back",
 
 ROBOT_RADIUS = 0.3      # m
 CIRCLE = np.array([(np.cos(a), np.sin(a)) for a in np.linspace(0, 2 * np.pi, 49)])
+CHI2_95 = 5.991     # chi-square value for 95% with 2 numbers (x and y)
 MAX_SENSORS = 6     # as many tick boxes as fit
 # what a new sensor can measure: label -> (distance, angle)
 SENSOR_KINDS = {"distance + angle": (True, True), "angle only": (False, True),
@@ -37,9 +38,9 @@ ACCENT = "#5aa2f5"
 SENSOR_COLOR = "#8f939c"   # gray: sensors are background, not something to compare
 # colour + line style for each pose, so they differ even in grayscale
 COLORS = {"true": TEXT, "wheels only": "#f58a5b",
-          "sensors only": "#35c98f", "EKF": ACCENT}
-STYLES = {"true": "-", "wheels only": "--", "sensors only": "--", "EKF": "-"}
-WIDTHS = {"sensors only": 3}    # thicker, so it still shows next to the EKF
+          "sensors only": "#35c98f", "KF": ACCENT}
+STYLES = {"true": "-", "wheels only": "--", "sensors only": "--", "KF": "-"}
+WIDTHS = {"sensors only": 3}    # thicker, so it still shows next to the KF
 
 
 def error(pose, truth):
@@ -57,6 +58,14 @@ def view_outline(pose, sensor):
     arc = np.column_stack([x + sensor.max_range * np.cos(angles),
                            y + sensor.max_range * np.sin(angles)])
     return np.vstack([[x, y], arc]), (x, y)
+
+
+def ellipse_outline(center, P):
+    # the area that should hold the robot's true position 95% of the time
+    # eigenvectors of the x, y part of P = the ellipse's axes, eigenvalues = variance along them
+    variances, axes = np.linalg.eigh(P[:2, :2])
+    lengths = np.sqrt(CHI2_95 * np.maximum(variances, 0))    # maximum: rounding can give -1e-20
+    return center + (CIRCLE * lengths) @ axes.T
 
 
 def draw_landmarks(ax, **kwargs):
@@ -98,6 +107,9 @@ class Scene:
             width = WIDTHS.get(name, 2)
             self.bodies[name] = self.line(COLORS[name], lw=width, ls=STYLES[name])
             self.noses[name] = self.line(COLORS[name], lw=width)
+        # on top of the robots: with the sensors on it's smaller than they are
+        self.ellipse = self.area(COLORS["KF"], 0.35)
+        self.ellipse_edge = self.line(COLORS["KF"], lw=1)
         self.new_view = self.area(ACCENT, 0.12)
         self.new_edge = self.line(ACCENT, lw=1.5, ls="--")
         self.new_spot = self.line(ACCENT, ls="", marker="s", ms=6)
@@ -126,6 +138,9 @@ class Scene:
                 self.trails[name].set_data([], [])
         self.move_robot("true", truth)
         self.true_body.set_xy(truth[:2] + ROBOT_RADIUS * CIRCLE)
+        outline = ellipse_outline(sim.estimates["KF"][:2], sim.P)
+        self.ellipse.set_xy(outline)
+        self.ellipse_edge.set_data(outline.T)
         for name, pose in sim.estimates.items():
             self.bodies[name].set_visible(pose is not None)
             self.noses[name].set_visible(pose is not None)
@@ -198,15 +213,15 @@ def sensors_only_problem(readings, pose):
 
 
 def draw_results(ax, truth, poses, note, problem):
-    # table of errors. The line samples on the left double as the legend
+    # table of how far off each estimate is. The line samples on the left double as the legend
     def write(x, y, text, color=TEXT, **kwargs):
         ax.text(x, y, text, color=color, fontsize=9.5, va="center", **kwargs)
 
     def sample(y, name):
         ax.plot([0, 0.06], [y, y], color=COLORS[name], ls=STYLES[name], lw=WIDTHS.get(name, 2.5))
 
-    write(0, 0.95, "Error", weight="bold")
-    for x, text in ((0.75, "position"), (1.0, "heading")):
+    write(0, 0.95, "Estimate", weight="bold")
+    for x, text in ((0.68, "distance from true robot"), (1.0, "heading difference")):
         write(x, 0.95, text, MUTED, ha="right")
     sample(0.83, "true")
     write(0.09, 0.83, "true robot")
@@ -218,7 +233,7 @@ def draw_results(ax, truth, poses, note, problem):
             write(1.0, y, "can't locate", MUTED, ha="right")
         else:
             position, turn = error(pose, truth)
-            write(0.75, y, f"{position:.2f} m", ha="right")
+            write(0.68, y, f"{position:.2f} m", ha="right")
             write(1.0, y, f"{np.degrees(turn):.1f}°", ha="right")
         y -= 0.12
     write(0, 0.29, problem, COLORS["sensors only"], linespacing=1.4)
@@ -289,7 +304,7 @@ def build_gui():
     ax_map.grid(color=GRID, lw=0.8)
     draw_landmarks(ax_map)
     ax_zoom.set(xticks=[], yticks=[])   # its grid moves with the robot, see Scene.follow()
-    ax_zoom.set_title("Close-up (1 m squares)", color=MUTED, fontsize=9, loc="left")
+    ax_zoom.set_title("Close-up (1 m squares). Shaded blue = KF's 95% position ellipse", color=MUTED, fontsize=9, loc="left")
     scenes = [Scene(ax_map), Scene(ax_zoom, close_up=True)]
     ax_info.set(xlim=(0, 1), ylim=(0, 1))
     ax_info.axis("off")
@@ -393,7 +408,7 @@ def build_gui():
     # --- driving
 
     def use_noise_sliders():
-        # copy the noise sliders onto every sensor (both the simulation and the EKF read these)
+        # copy the noise sliders onto every sensor (both the simulation and the KF read these)
         for sensor in SENSORS:
             if sensor.range_noise is not None:
                 sensor.range_noise = range_noise.val
@@ -410,6 +425,8 @@ def build_gui():
         state["table_time"] = 0.0       # update the table again once there are readings
 
     def tick():
+        if not plt.fignum_exists(fig.number):
+            return False        # the window was just closed: stop the timer
         now = time.perf_counter()
         dt = min(now - state["last_time"], 0.1)     # no big jumps after a pause
         state["last_time"] = now

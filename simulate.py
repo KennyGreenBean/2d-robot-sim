@@ -3,7 +3,7 @@ simulate.py = simulate robot localization
 
 The robot starts at TRUE_POSE and can be moved with move(). Every sensor in SENSORS takes one set
 of readings of the landmarks it can see. The robot only
-has a rough GUESS of where it is; the EKF will use the readings to fix it.
+has a rough GUESS of where it is; the KF will use the readings to fix it.
 """
 
 import numpy as np
@@ -17,7 +17,7 @@ LANDMARKS = np.array([
     [ 0.0, -5.5], [ 2.0, -1.0], [ 5.0,  5.0], [ 5.0, -5.0], [ 9.0,  0.0],
 ])
 
-# where the robot really is (x, y, heading) - hidden from the EKF
+# where the robot really is (x, y, heading) - hidden from the KF
 TRUE_POSE = np.array([0.0, 3.0, np.radians(40)])
 
 

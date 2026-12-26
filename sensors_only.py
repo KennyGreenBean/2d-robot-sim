@@ -1,7 +1,7 @@
 """
 sensors_only.py = work out the pose from the landmark readings and the IMU alone.
 
-NOT an EKF: it has no starting guess and remembers nothing between readings.
+NOT a Kalman filter: it has no starting guess and remembers nothing between readings.
 """
 
 import numpy as np
@@ -10,11 +10,15 @@ from frames import make_transform, transform_point
 from sensors import SENSORS
 from simulate import LANDMARKS
 
+def readings_in_robot_frame(readings):
+    # where each reading says its landmark sits, seen from the robot
+    return np.array([transform_point(SENSORS[i].T_robot_sensor(), [d * np.cos(a), d * np.sin(a)])
+                     for i, _, d, a in readings])
+
+
 def pose_from_readings(readings, heading=None):
     # direct mapping, readings -> pose (no guess)
-    # each reading says where its landmark sits in the robot frame
-    seen = np.array([transform_point(SENSORS[i].T_robot_sensor(), [d * np.cos(a), d * np.sin(a)])
-                     for i, _, d, a in readings])
+    seen = readings_in_robot_frame(readings)
     on_map = LANDMARKS[[j for _, j, _, _ in readings]]
     if heading is None:
         # heading = turn that lines up the landmark layout the robot sees with the map

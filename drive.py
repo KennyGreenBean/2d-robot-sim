@@ -4,14 +4,15 @@ drive.py = the user drives the robot while it works out where it is.
 Each step:
     1. the robot really moves (truth, hidden from the estimates)
     2. its wheels report how far they think it moved, with noise
-    3. predict: "wheels only" and the EKF move by what the wheels reported
+    3. predict: "wheels only" and the KF move by what the wheels reported,
+       and the KF gets less sure of itself (P grows)
     4. a few times per second, landmark and IMU (heading) readings arrive:
-       the EKF corrects itself, and "sensors only" works out a fresh pose from nothing else
+       the KF corrects itself, and "sensors only" works out a fresh pose from nothing else
 """
 
 import numpy as np
 
-from ekf import correct, correct_heading, predict
+from kf import correct, predict
 from simulate import move, take_heading, take_readings, wheel_noise_std
 from frames import wrap_angle
 from sensors import IMU_NOISE
@@ -23,19 +24,25 @@ TRAIL_STEP = 0.1     # distance between saved trail points (m)
 TRAIL_POINTS = 500   # points kept per trail (about 50 m): longer ones slow the window down
 MAP_LIMIT = np.array([9.6, 6.6])   # the robot can't drive past this x, y (m)
 
+# how unsure the KF is of its starting guess: std dev of (x in m, y in m, heading in rad)
+# the window's starting guess sliders go up to 1.5 m and 45 deg, and these make that 3 std devs:
+# the worst starting guess a user can pick is unlikely, but still believable to the KF
+START_STD = np.array([0.5, 0.5, np.radians(15)])
+
 
 class DriveSim:
     def __init__(self, truth, guess):
         self.truth = np.array(truth, dtype=float)
         # name -> estimated pose, or None if it can't tell
-        # wheels only and the EKF start from the same guess, sensors only never gets one
+        # wheels only and the KF start from the same guess, sensors only never gets one
         self.estimates = {"wheels only": np.array(guess),
                           "sensors only": None,
-                          "EKF": np.array(guess)}
+                          "KF": np.array(guess)}
+        self.P = np.diag(START_STD**2)      # how unsure the KF is, see kf.py
         self.readings = []
         self.since_sensed = SENSE_EVERY     # so the first step takes readings
         self.distance = 0.0
-        self.trails = {"true": [], "wheels only": [], "sensors only": [], "EKF": []}
+        self.trails = {"true": [], "wheels only": [], "sensors only": [], "KF": []}
         self.add_to_trails()
 
     def step(self, speed, turn_rate, dt, wheel_noise, enabled, imu_noise=None):
@@ -51,8 +58,10 @@ class DriveSim:
         std = wheel_noise_std(distance, turn, wheel_noise)
         wheel_distance = distance + np.random.normal(0, std[0])
         wheel_turn = turn + np.random.normal(0, std[1])
-        for name in ("wheels only", "EKF"):
-            self.estimates[name] = predict(self.estimates[name], wheel_distance, wheel_turn)
+        self.estimates["wheels only"] = move(self.estimates["wheels only"],
+                                             wheel_distance, wheel_turn)
+        self.estimates["KF"], self.P = predict(self.estimates["KF"], self.P,
+                                                wheel_distance, wheel_turn, wheel_noise)
 
         self.since_sensed += dt
         if self.since_sensed >= SENSE_EVERY:
@@ -64,11 +73,11 @@ class DriveSim:
     def sense(self, enabled, imu_noise):
         self.readings = [r for r in take_readings(self.truth)
                          if enabled[r[0]] and (r[2] is None or r[2] > MIN_RANGE)]
-        self.estimates["EKF"] = correct(self.estimates["EKF"], self.readings)
         heading = None
         if imu_noise is not None:
             heading = take_heading(self.truth, imu_noise)
-            self.estimates["EKF"] = correct_heading(self.estimates["EKF"], heading, imu_noise)
+        self.estimates["KF"], self.P = correct(self.estimates["KF"], self.P, self.readings,
+                                                heading, imu_noise)
         self.estimates["sensors only"] = locate_without_guess(self.readings, heading)
 
     def add_to_trails(self):
